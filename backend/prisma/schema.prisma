@@ -1,0 +1,440 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// MedFinderZW — Prisma Schema
+// PostgreSQL · MVP data model
+// ─────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ENUMS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+enum Role {
+  PATIENT
+  PHARMACIST
+  ADMIN
+}
+
+// Full lifecycle: patient → pharmacy → patient
+enum ReservationStatus {
+  PENDING    // submitted, awaiting pharmacy acknowledgment
+  CONFIRMED  // pharmacy confirmed the hold
+  READY      // medicine set aside, patient notified
+  COLLECTED  // patient collected — terminal success state
+  CANCELLED  // patient cancelled before collection
+  DECLINED   // pharmacy declined (out of stock, policy, etc.)
+  EXPIRED    // hold window elapsed with no action
+  NO_SHOW    // pharmacy marked patient as no-show after READY
+}
+
+// Pharmaceutical dosage forms — covers most ZW dispensary products
+enum DrugForm {
+  TABLET
+  CAPSULE
+  SYRUP
+  SUSPENSION    // reconstitutable powder + liquid
+  INJECTION     // ampoule / vial
+  CREAM
+  OINTMENT
+  EYE_DROPS
+  EAR_DROPS
+  NASAL_SPRAY
+  INHALER
+  SUPPOSITORY
+  PATCH
+  POWDER        // sachets, e.g. ORS
+  LOZENGE
+  GEL
+  OTHER
+}
+
+// How an alias relates to its canonical Drug
+enum DrugAliasType {
+  BRAND      // registered trade name, e.g. "Augmentin" for Amoxicillin-Clavulanate
+  COMMON     // widely-used colloquial / historical name, e.g. "Panadol"
+  SHORTHAND  // local abbreviation, e.g. "Cotrim" for Cotrimoxazole
+}
+
+// What action the pharmacy took when responding to a reservation
+enum PharmacyResponseAction {
+  CONFIRMED  // stock confirmed, hold placed
+  DECLINED   // cannot fulfill — see message for reason
+  INFO       // informational reply without changing status
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// USERS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Single user table for all roles; role-specific data lives in relation tables.
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  // Zimbabwe phone numbers: +263XXXXXXXXX (9 digits after country code)
+  phone        String?   @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         Role      @default(PATIENT)
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // Relations
+  staffProfiles      PharmacyStaff[]
+  reservations       Reservation[]
+  pharmacyResponses  PharmacyResponse[]
+  favoritePharmacies FavoritePharmacy[]
+  searchHistory      SearchHistory[]
+  searchRequests     SearchRequest[]
+
+  @@index([email])
+  @@index([role])
+  @@index([isActive])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PHARMACY + BRANCHES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// The pharmacy brand / legal entity. Does not hold location data.
+// A single-location pharmacy still has exactly one PharmacyBranch.
+model Pharmacy {
+  id          String   @id @default(cuid())
+  name        String                       // trading name, e.g. "City Health Pharmacy"
+  legalName   String?                      // registered company name if different
+  description String?
+  logoUrl     String?
+  website     String?
+  isActive         Boolean  @default(true)
+  // Self-service onboarding: false = pending admin approval
+  isApproved       Boolean  @default(true)
+  registrationNote String?  // applicant's description during self-onboarding
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  branches PharmacyBranch[]
+  staff    PharmacyStaff[]
+
+  @@index([name])
+}
+
+// A physical location of a pharmacy. Location data, operating hours, and
+// inventory all live here. This is the entity users search against.
+model PharmacyBranch {
+  id         String  @id @default(cuid())
+  pharmacyId String
+  // Branch display name — for chains: "Borrowdale Branch", "CBD Branch"
+  // For single-location pharmacies, duplicate the parent name is fine.
+  name       String
+
+  // Location
+  address   String
+  suburb    String?  // e.g. "Avondale", "Borrowdale", "Mbare"
+  city      String   // e.g. "Harare", "Bulawayo"
+  latitude  Float
+  longitude Float
+
+  // Contact
+  phone    String
+  whatsapp String?
+  email    String?
+
+  // Operating hours (24-hour format strings, e.g. "08:00")
+  openingTime String
+  closingTime String
+  isOpen24h   Boolean @default(false)
+
+  // Payment & insurance
+  paymentMethods      String[] @default([])  // e.g. ["CASH", "ECOCASH", "VISA", "ZIMSWITCH"]
+  acceptedMedicalAids String[] @default([])  // e.g. ["CIMAS", "PSMAS", "NSSA"]
+
+  // POS integration webhook key — unique per branch
+  webhookKey String? @unique
+
+  // Verification & status
+  isVerified Boolean @default(false)
+  isActive   Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  pharmacy      Pharmacy         @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+  inventory     InventoryItem[]
+  reservations  Reservation[]
+  favorites     FavoritePharmacy[]
+  staff         PharmacyStaff[]
+  searchHistory SearchHistory[]
+
+  @@index([pharmacyId])
+  @@index([city])
+  @@index([latitude, longitude])          // bounding-box pre-filter for geo-search
+  @@index([isActive, isVerified])
+  @@index([isActive, city])
+}
+
+// Joins a User (pharmacist) to a Pharmacy (parent entity, not branch).
+// A pharmacist linked to a pharmacy can manage all its branches.
+model PharmacyStaff {
+  id         String   @id @default(cuid())
+  userId     String
+  pharmacyId String
+  branchId   String?
+  isOwner    Boolean  @default(false)  // owner can add/remove staff
+  createdAt  DateTime @default(now())
+
+  user     User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  pharmacy Pharmacy        @relation(fields: [pharmacyId], references: [id], onDelete: Cascade)
+  branch   PharmacyBranch? @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, pharmacyId, branchId])
+  @@index([pharmacyId])
+  @@index([userId])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DRUG CATALOGUE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// The canonical drug entity keyed on its generic (INN) name.
+// One Drug can have many brand aliases and many inventory items (different
+// strengths / forms / branches).
+model Drug {
+  id     String  @id @default(cuid())
+  // International Non-proprietary Name (INN), e.g. "Amoxicillin"
+  name   String  @unique
+  // WHO Anatomical Therapeutic Chemical classification, e.g. "J01CA04"
+  atcCode String? @unique
+  // Therapeutic category, e.g. "Antibiotic", "Antidiabetic", "Antimalarial"
+  category             String
+  description          String?
+  requiresPrescription Boolean @default(false)
+  // Schedule III / IV / V controlled substances flag
+  isControlled         Boolean @default(false)
+  // Zimbabwe Essential Medicines List — useful for priority display
+  isOnZimEML           Boolean @default(false)
+  notes                String? // pharmacist-facing notes
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  aliases   DrugAlias[]
+  inventory InventoryItem[]
+
+  @@index([name])
+  @@index([category])
+  @@index([isOnZimEML])
+  @@index([requiresPrescription])
+}
+
+// Brand names, colloquial names, and shorthand for a Drug.
+// Both brand search ("Augmentin") and generic search ("Amoxicillin") must
+// resolve to the same Drug and its inventory rows.
+model DrugAlias {
+  id     String        @id @default(cuid())
+  drugId String
+  name   String        // e.g. "Panadol", "Augmentin", "Flagyl", "Cotrim"
+  type   DrugAliasType @default(BRAND)
+  // Allow deactivating stale names without deleting them
+  isActive Boolean     @default(true)
+  createdAt DateTime   @default(now())
+
+  drug Drug @relation(fields: [drugId], references: [id], onDelete: Cascade)
+
+  @@unique([drugId, name])
+  @@index([name])      // primary index for ILIKE alias search
+  @@index([drugId])
+  @@index([isActive])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// INVENTORY
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// A specific drug product at a specific branch.
+// The unique key is (branchId, drugId, form, strength) — the same branch can
+// stock Amoxicillin 250mg Capsule AND Amoxicillin 500mg Capsule as separate rows.
+model InventoryItem {
+  id       String @id @default(cuid())
+  branchId String
+  drugId   String
+
+  // Product specification
+  brandName String?   // specific brand stocked, e.g. "Amoxil" — null means generic
+  form      DrugForm  @default(TABLET)
+  strength  String    // e.g. "500mg", "250mg/5ml", "10mg/2ml"
+  // Units per pack — important for pricing context
+  // e.g. 28 for a blister of 28 tablets; 1 for a single bottle
+  packSize  Int       @default(1)
+  // What one unit is called (for display: "per tablet", "per bottle")
+  unit      String    @default("tablet")
+
+  // Pricing in USD (primary currency in Zimbabwe)
+  pricePerPack Decimal  @db.Decimal(10, 2)  // what the patient pays per pack
+  pricePerUnit Decimal? @db.Decimal(10, 4)  // = pricePerPack / packSize; stored for quick display
+
+  // Stock levels
+  quantityPacks Int     @default(0)   // number of packs currently in stock
+  inStock       Boolean @default(true)
+
+  // Optional expiry window (month-year precision is sufficient for MVP)
+  expiryYear  Int?
+  expiryMonth Int?  // 1–12
+
+  // Soft-delete: deactivate without losing history
+  isActive Boolean @default(true)
+
+  // Audit trail
+  updatedBy String?   // userId of last staff member to edit
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  branch       PharmacyBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  drug         Drug           @relation(fields: [drugId], references: [id])
+  reservations Reservation[]
+
+  // One row per branch per drug variant (form + strength combination)
+  @@unique([branchId, drugId, form, strength])
+  @@index([branchId])
+  @@index([drugId])
+  @@index([inStock])
+  @@index([branchId, inStock])    // fast lookup: what does this branch have in stock?
+  @@index([drugId, inStock])      // fast lookup: which branches have this drug in stock?
+  @@index([isActive])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// RESERVATIONS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// A patient's request to hold medicine at a specific branch.
+// priceSnapshot locks the price at reservation time so neither party can
+// dispute it if the pharmacy later updates their inventory pricing.
+model Reservation {
+  id              String            @id @default(cuid())
+  userId          String
+  branchId        String
+  inventoryItemId String
+
+  quantityPacks   Int               @default(1)
+  // Price locked at reservation creation — prevents disputes
+  priceSnapshot   Decimal           @db.Decimal(10, 2)
+
+  status          ReservationStatus @default(PENDING)
+  notes           String?   // patient's message to the pharmacy
+
+  // Hold window — default 4 hours; set at creation time
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch        PharmacyBranch @relation(fields: [branchId], references: [id])
+  inventoryItem InventoryItem  @relation(fields: [inventoryItemId], references: [id])
+  response      PharmacyResponse?  // at most one formal response per reservation
+
+  @@index([userId])
+  @@index([branchId])
+  @@index([status])
+  @@index([expiresAt])               // for the expiry sweep job
+  @@index([userId, status])          // patient "my active reservations" query
+  @@index([branchId, status])        // pharmacy "pending queue" query
+}
+
+// The pharmacy's formal acknowledgment of a reservation.
+// Decoupled from Reservation so the status update and the human message
+// are stored separately and the response is auditable on its own.
+model PharmacyResponse {
+  id            String                 @id @default(cuid())
+  reservationId String                 @unique  // exactly one response per reservation
+  respondedById String                          // userId of the staff member who acted
+  action        PharmacyResponseAction
+  message       String?                // optional note to the patient, e.g. decline reason
+  createdAt     DateTime               @default(now())
+
+  reservation Reservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  respondedBy User        @relation(fields: [respondedById], references: [id])
+
+  @@index([reservationId])
+  @@index([respondedById])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// USER ACTIVITY
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// A user's starred/saved pharmacies for quick access.
+model FavoritePharmacy {
+  id       String   @id @default(cuid())
+  userId   String
+  branchId String
+  // Personal note, e.g. "closest to work", "good prices on insulin"
+  notes    String?
+  createdAt DateTime @default(now())
+
+  user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch PharmacyBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, branchId])
+  @@index([userId])
+}
+
+// What the patient searched for and where — shown in the app as recent searches.
+// Separate from SearchRequest: this is the user-facing UX history layer.
+// Rows are written when an authenticated user submits a query that returns results.
+model SearchHistory {
+  id       String @id @default(cuid())
+  userId   String
+  query    String           // raw search term, e.g. "Amoxicillin"
+
+  // Location at time of search — used to re-run with current location
+  lat  Float?
+  lng  Float?
+  city String?  // reverse-geocoded for display, e.g. "Harare"
+
+  // Optional: if the user tapped into a specific branch from this search
+  branchId String?
+
+  resultCount Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  user   User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch PharmacyBranch? @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([userId, createdAt(sort: Desc)])  // "show my last 20 searches" query
+  @@index([query])                          // "popular searches" analytics
+}
+
+// Raw event log of every search — including anonymous ones.
+// Used for analytics, search quality monitoring, and rate-limiting abuse detection.
+// Do NOT use this for displaying history to users; use SearchHistory instead.
+model SearchRequest {
+  id    String  @id @default(cuid())
+  // null for unauthenticated (guest) searches
+  userId String?
+
+  query      String
+  lat        Float
+  lng        Float
+  radiusKm   Float   @default(10)
+  resultCount Int    @default(0)
+  // Backend Haversine query execution time in ms — useful for perf monitoring
+  responseTimeMs Int?
+
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([createdAt])         // time-series aggregation: searches per hour/day
+  @@index([query])             // popular medicines being searched
+  @@index([resultCount])       // zero-result searches to identify coverage gaps
+}

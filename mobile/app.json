@@ -1,0 +1,66 @@
+{
+  "expo": {
+    "name": "MedFinderZW",
+    "slug": "medfinderzw",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/logo.png",
+    "scheme": "medfinderzw",
+    "userInterfaceStyle": "automatic",
+    "splash": {
+      "image": "./assets/logo.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0f766e"
+    },
+    "assetBundlePatterns": ["**/*"],
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.medfinderzw.app",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "MedFinderZW uses your location to find nearby pharmacies.",
+        "NSLocationAlwaysUsageDescription": "MedFinderZW uses your location to find nearby pharmacies.",
+        "NSCameraUsageDescription": "MedFinderZW uses your camera to scan prescriptions.",
+        "NSPhotoLibraryUsageDescription": "MedFinderZW accesses your photos to attach prescriptions."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0f766e"
+      },
+      "package": "com.medfinderzw.app",
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "CAMERA",
+        "READ_MEDIA_IMAGES",
+        "READ_EXTERNAL_STORAGE"
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "static",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "MedFinderZW accesses your photos to attach prescriptions.",
+          "cameraPermission": "MedFinderZW uses your camera to scan prescriptions."
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "MedFinderZW uses your location to find nearby pharmacies.",
+          "locationWhenInUsePermission": "MedFinderZW uses your location to find nearby pharmacies."
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
